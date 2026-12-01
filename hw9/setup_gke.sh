@@ -76,12 +76,31 @@ exists gcloud artifacts repositories describe $AR_REPO --location=$REGION || \
 # nodes may pull images from this one repository only
 gcloud artifacts repositories add-iam-policy-binding $AR_REPO --location=$REGION --quiet \
   --member="serviceAccount:$NODE_GSA" --role=roles/artifactregistry.reader >/dev/null
-if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+cloud_build() {   # build the image on Google's servers with Cloud Build (only the source is uploaded)
+  gcloud services enable cloudbuild.googleapis.com
+  local NUM; NUM=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+  local BSA="$NUM-compute@developer.gserviceaccount.com"     # Cloud Build's default build identity
+  gcloud artifacts repositories add-iam-policy-binding $AR_REPO --location=$REGION --quiet \
+    --member="serviceAccount:$BSA" --role=roles/artifactregistry.writer >/dev/null
+  for R in logging.logWriter storage.objectViewer; do
+    gcloud projects add-iam-policy-binding "$PROJECT_ID" --condition=None --quiet \
+      --member="serviceAccount:$BSA" --role=roles/$R >/dev/null
+  done
+  gcloud builds submit "$HERE" --tag "$IMAGE" --region="$REGION"
+}
+if gcloud artifacts docker images describe "$IMAGE" >/dev/null 2>&1; then
+  echo "  image already in Artifact Registry - skipping the build"
+elif [ "${BUILDER:-docker}" = docker ] && command -v docker >/dev/null && docker info >/dev/null 2>&1; then
   gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet >/dev/null 2>&1
   docker build -t "$IMAGE" "$HERE"
-  docker push "$IMAGE"
-else                                   # no local Docker: build in the cloud instead
-  gcloud builds submit "$HERE" --tag "$IMAGE"
+  ok=""
+  for i in 1 2 3 4; do           # Cloud Shell's network can drop the upload: retry
+    docker push "$IMAGE" && { ok=1; break; }
+    echo "  push failed (attempt $i), retrying in 15 s..."; sleep 15
+  done
+  [ -n "$ok" ] || { echo "  docker push keeps failing - building with Cloud Build instead"; cloud_build; }
+else
+  cloud_build                    # BUILDER=cloud, or no local Docker
 fi
 
 say "5/9 GKE cluster $CLUSTER ($NODES x $NODE_TYPE in $ZONE, Workload Identity on) - takes ~5-8 min"
